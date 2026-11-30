@@ -13,12 +13,12 @@ export WANDB_PROJECT="${WANDB_PROJECT:-torchtitan-orah}"
 siglep_checkpoint="${ORAH_SIGLEP_CHECKPOINT:-/p01/whan/ecg_encoder/src/runs/pretrain/siglip2-base-patch16-naflex/2/checkpoints/epoch_best.pt}"
 unset ORAH_BENCHMARK_STEPS ORAH_PIPELINE_DEBUG ORAH_CHECKPOINT ORAH_SIGLEP_CHECKPOINT
 mkdir -p outputs/orah_train
-run_dir=$(mktemp -d outputs/orah_train/run.XXXXXXXX)
+run_dir=/p01/whan/torchtitan/outputs/orah_train/run.MtXJU686
 printf 'Saving training outputs under %s\n' "$run_dir"
 
-ORAH_STAGE=1 ORAH_SIGLEP_CHECKPOINT="$siglep_checkpoint" \
-    MODULE=torchtitan_recipes.orah CONFIG=orah_pretrain \
-    bash run_train.sh --output-dir "$run_dir/pretrain1"
+# ORAH_STAGE=1 ORAH_SIGLEP_CHECKPOINT="$siglep_checkpoint" \
+#     MODULE=torchtitan_recipes.orah CONFIG=orah_pretrain \
+#     bash run_train.sh --output-dir "$run_dir/pretrain1"
 
 checkpoint=$(ls -d "$run_dir/pretrain1"/checkpoint/step-*/.metadata | sort -V | tail -n 1)
 ORAH_STAGE=2 ORAH_CHECKPOINT="${checkpoint%/.metadata}" \
