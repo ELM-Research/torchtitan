@@ -11,11 +11,13 @@
 
 import argparse
 import json
+import math
 import os
 import secrets
 import string
-from collections import Counter
+from collections import Counter, defaultdict
 from pathlib import Path
+from statistics import mean, stdev
 
 import torch
 import torch.distributed.checkpoint as dcp
@@ -85,6 +87,23 @@ def _metrics(records: list[dict]) -> dict:
     }
 
 
+def _aggregate_metrics(runs: list[dict]) -> dict:
+    scores = defaultdict(list)
+    for run in runs:
+        for group, metrics in run["metrics"].items():
+            for name, score in metrics.items():
+                scores[group, name].append(score)
+
+    aggregate = {}
+    for (group, name), values in scores.items():
+        aggregate.setdefault(group, {})[name] = {
+            "mean": mean(values),
+            "std": stdev(values) if len(values) > 1 else 0.0,
+            "n": len(values),
+        }
+    return aggregate
+
+
 def _load_model(checkpoint, *, flavor, tokenizer, device, max_new_tokens):
     config = build_model_config(
         flavor,
@@ -115,7 +134,9 @@ def _load_model(checkpoint, *, flavor, tokenizer, device, max_new_tokens):
 
 
 @torch.inference_mode()
-def _generate(model, *, tokenizer, prompt, ecg_path, device, max_new_tokens):
+def _generate(
+    model, *, tokenizer, prompt, ecg_path, device, max_new_tokens, temperature
+):
     prompt_ids = tokenizer.encode(prompt, add_bos=False, add_eos=False)
     if len(prompt_ids) + max_new_tokens > model.config.max_context_length:
         raise ValueError(f"Prompt for {ecg_path} exceeds the evaluation context")
@@ -144,13 +165,82 @@ def _generate(model, *, tokenizer, prompt, ecg_path, device, max_new_tokens):
             model._get_attention_metadata(step_positions_T),
         )
         logits_V = model.lm_head(hidden_TD[-1])
-        next_id = logits_V.argmax()
+        if temperature is None:
+            next_id = logits_V.argmax()
+        else:
+            probabilities_V = (logits_V.float() / temperature).softmax(dim=-1)
+            next_id = torch.multinomial(probabilities_V, num_samples=1).squeeze(0)
         token = next_id.item()
         if token in stop_ids:
             break
         generated.append(token)
         inputs_TD = torch.cat((inputs_TD, model.tok_embeddings(next_id[None])))
     return tokenizer.decode(generated, skip_special_tokens=False).strip()
+
+
+def _write_json(path: Path, data) -> None:
+    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+
+
+def _evaluate_seed(
+    model,
+    *,
+    rows,
+    tokenizer,
+    ecg_root,
+    device,
+    max_new_tokens,
+    temperature,
+    run_dir,
+    seed,
+):
+    num_ecg_tokens = model.config.vision_encoder.num_ecg_tokens
+    records = []
+    for row in rows:
+        messages = prepare_sft_messages(row["text"], num_ecg_tokens=num_ecg_tokens)
+        ecg_path = ecg_root / row["ecg_path"].lstrip("/")
+        history = []
+        for message in messages:
+            if message["role"] != "assistant":
+                history.append(message)
+                continue
+
+            prompt = tokenizer.apply_chat_template(
+                history, add_generation_prompt=True, enable_thinking=True
+            ).removesuffix("<think>\n")
+            prediction = _generate(
+                model,
+                tokenizer=tokenizer,
+                prompt=prompt,
+                ecg_path=ecg_path,
+                device=device,
+                max_new_tokens=max_new_tokens,
+                temperature=temperature,
+            )
+            records.append(
+                {
+                    "prompt": prompt,
+                    "ground_truth": message["content"],
+                    "predicted": prediction,
+                }
+            )
+            # Keep historical reasoning in the prompt as in SFT.
+            history.append(
+                {
+                    "role": "assistant",
+                    "content": prediction.replace(ECG_TOKEN, ""),
+                    "reasoning_content": "",
+                }
+            )
+
+    predictions = run_dir / f"seed_{seed}.json"
+    _write_json(predictions, records)
+    return {
+        "seed": seed,
+        "num_pairs": len(records),
+        "metrics": _metrics(records),
+        "file": predictions.name,
+    }
 
 
 def main():
@@ -160,7 +250,14 @@ def main():
     parser.add_argument(
         "--model", choices=("4B", "9B"), default=os.getenv("ORAH_MODEL", "4B")
     )
-    parser.add_argument("--seed", type=int, help="A fresh random seed by default")
+    seed_options = parser.add_mutually_exclusive_group()
+    seed_options.add_argument("--seed", type=int, help="Run with this specific seed")
+    seed_options.add_argument(
+        "--num-seeds", type=int, default=1, help="Number of random seeds (default: 1)"
+    )
+    parser.add_argument(
+        "--temperature", type=float, help="Sample at this temperature (default: greedy)"
+    )
     parser.add_argument("--limit", type=int, help="Evaluate N randomly selected rows")
     parser.add_argument("--max-new-tokens", type=int, default=1024)
     args = parser.parse_args()
@@ -170,13 +267,23 @@ def main():
         parser.error("--limit requires a positive count and --benchmark")
     if args.seed is not None and not 0 <= args.seed < 2**64:
         parser.error("--seed must be an unsigned 64-bit integer")
+    if not 1 <= args.num_seeds <= 2**32:
+        parser.error("--num-seeds must be between 1 and 2**32")
+    if args.temperature is not None and (
+        not math.isfinite(args.temperature) or args.temperature <= 0
+    ):
+        parser.error("--temperature must be positive and finite")
     if args.max_new_tokens < 1:
         parser.error("--max-new-tokens must be positive")
     if not torch.cuda.is_available():
         parser.error("Orah evaluation requires a CUDA GPU")
 
-    seed = secrets.randbits(32) if args.seed is None else args.seed
-    torch.manual_seed(seed)
+    seeds = (
+        secrets.SystemRandom().sample(range(2**32), args.num_seeds)
+        if args.seed is None
+        else [args.seed]
+    )
+    torch.manual_seed(seeds[0])
     torch.set_float32_matmul_precision("high")
     device = torch.device("cuda")
     tokenizer_path = os.environ.get("ORAH_TOKENIZER") or snapshot_download(
@@ -199,70 +306,47 @@ def main():
     benchmarks = (
         [_BENCHMARKS[args.benchmark]] if args.benchmark else _BENCHMARKS.values()
     )
+    output_dir = args.checkpoint
+    if args.limit is not None:
+        output_dir /= f"debug_{args.limit}"
+
     for benchmark in benchmarks:
-        dataset = load_dataset(f"ELM-Research/{benchmark}", split="test")
-        run_dir = args.checkpoint
-        if args.limit is not None:
-            if args.limit > len(dataset):
-                parser.error(f"--limit exceeds the {len(dataset)} rows in {benchmark}")
-            dataset = dataset.shuffle(seed=seed).select(range(args.limit))
-            run_dir /= f"debug_{args.limit}"
-        print(f"Evaluating {benchmark} with seed {seed}", flush=True)
-        records = []
-        for row in tqdm(dataset, desc=benchmark):
-            messages = prepare_sft_messages(
-                row["text"], num_ecg_tokens=model.config.vision_encoder.num_ecg_tokens
-            )
-            ecg_path = ecg_root / row["ecg_path"].lstrip("/")
-            history = []
-            for message in messages:
-                if message["role"] != "assistant":
-                    history.append(message)
-                    continue
+        dataset_name = f"ELM-Research/{benchmark}"
+        dataset = load_dataset(dataset_name, split="test")
+        if args.limit is not None and args.limit > len(dataset):
+            parser.error(f"--limit exceeds the {len(dataset)} rows in {benchmark}")
 
-                prompt = tokenizer.apply_chat_template(
-                    history, add_generation_prompt=True, enable_thinking=True
-                ).removesuffix("<think>\n")
-                prediction = _generate(
-                    model,
-                    tokenizer=tokenizer,
-                    prompt=prompt,
-                    ecg_path=ecg_path,
-                    device=device,
-                    max_new_tokens=args.max_new_tokens,
-                )
-                records.append(
-                    {
-                        "prompt": prompt,
-                        "ground_truth": message["content"],
-                        "predicted": prediction,
-                    }
-                )
-                # Keep historical reasoning in the prompt as in SFT.
-                history.append(
-                    {
-                        "role": "assistant",
-                        "content": prediction.replace(ECG_TOKEN, ""),
-                        "reasoning_content": "",
-                    }
-                )
-
-        run_dir /= f"ELM-Research_{benchmark}"
+        run_dir = output_dir / dataset_name.replace("/", "_")
         run_dir.mkdir(parents=True, exist_ok=True)
-        predictions = run_dir / f"seed_{seed}.json"
-        predictions.write_text(json.dumps(records, indent=2) + "\n", encoding="utf-8")
-        run = {
-            "seed": seed,
-            "num_pairs": len(records),
-            "metrics": _metrics(records),
-            "file": predictions.name,
-        }
-        summary = run_dir / "summary.json"
-        summary.write_text(
-            json.dumps({"runs": [run]}, indent=2) + "\n", encoding="utf-8"
-        )
-        print(json.dumps(run, indent=2))
-        print(f"Saved evaluation results to {summary}")
+        summary_path = run_dir / "summary.json"
+        runs = []
+        summary = {"runs": runs}
+        if args.temperature is not None:
+            summary["temperature"] = args.temperature
+
+        for seed in seeds:
+            torch.manual_seed(seed)
+            rows = dataset
+            if args.limit is not None:
+                rows = dataset.shuffle(seed=seed).select(range(args.limit))
+            print(f"Evaluating {benchmark} with seed {seed}", flush=True)
+            run = _evaluate_seed(
+                model,
+                rows=tqdm(rows, desc=benchmark),
+                tokenizer=tokenizer,
+                ecg_root=ecg_root,
+                device=device,
+                max_new_tokens=args.max_new_tokens,
+                temperature=args.temperature,
+                run_dir=run_dir,
+                seed=seed,
+            )
+            runs.append(run)
+            if len(seeds) > 1:
+                summary["aggregate"] = _aggregate_metrics(runs)
+            _write_json(summary_path, summary)
+            print(json.dumps(run, indent=2))
+        print(f"Saved evaluation results to {summary_path}")
 
 
 if __name__ == "__main__":
