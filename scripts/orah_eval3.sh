@@ -1,6 +1,4 @@
 CHECKPOINT="/p01/whan/torchtitan/outputs/orah_train/run.MtXJU686/sft2/checkpoint/step-12735"
-NUM_SEEDS=3
-TEMPERATURE=1.0
 ECG_ROOT="/p01/whan/data/ptb_xl"
 BENCHMARK="/p01/whan/test/ECG-Language-Models/ecg-reasoning-benchmark"
 
