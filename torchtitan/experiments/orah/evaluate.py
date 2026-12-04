@@ -16,6 +16,7 @@ import os
 import secrets
 import string
 from collections import Counter, defaultdict
+from functools import partial
 from pathlib import Path
 from statistics import mean, stdev
 
@@ -42,6 +43,7 @@ from torchtitan.models.common.multimodal import (
 
 
 _BENCHMARKS = {"r1": "ECG-R1-Benchmark", "cot": "ECG-QA-CoT-Benchmark"}
+_REASONING_MAX_NEW_TOKENS = 1024
 _REMOVE_PUNCTUATION = str.maketrans("", "", string.punctuation)
 
 
@@ -104,7 +106,7 @@ def _aggregate_metrics(runs: list[dict]) -> dict:
     return aggregate
 
 
-def _load_model(checkpoint, *, flavor, tokenizer, device, max_new_tokens):
+def _load_model(checkpoint, *, flavor, tokenizer, device, max_context_length):
     config = build_model_config(
         flavor,
         encoder=SigLEP.Config(
@@ -115,7 +117,7 @@ def _load_model(checkpoint, *, flavor, tokenizer, device, max_new_tokens):
         ),
         ecg_token_id=tokenizer.token_to_id(ECG_TOKEN),
         parallelism=ParallelismConfig(),
-        seq_len=4096 + max_new_tokens,
+        seq_len=max_context_length,
         attn_backend="flex",
         vocab_size=tokenizer.get_vocab_size(),
     )
@@ -135,7 +137,7 @@ def _load_model(checkpoint, *, flavor, tokenizer, device, max_new_tokens):
 
 @torch.inference_mode()
 def _generate(
-    model, *, tokenizer, prompt, ecg_path, device, max_new_tokens, temperature
+    model, *, tokenizer, prompt, ecg, ecg_path, device, max_new_tokens, temperature
 ):
     prompt_ids = tokenizer.encode(prompt, add_bos=False, add_eos=False)
     if len(prompt_ids) + max_new_tokens > model.config.max_context_length:
@@ -145,7 +147,7 @@ def _generate(
         != model.config.vision_encoder.num_ecg_tokens
     ):
         raise ValueError(f"Incorrect number of ECG placeholders for {ecg_path}")
-    ecg_BCL = torch.as_tensor(load_ecg(ecg_path), device=device).unsqueeze(0)
+    ecg_BCL = torch.as_tensor(ecg, device=device).unsqueeze(0)
     tokens_T = torch.tensor(prompt_ids, device=device)
     inputs_TD = gather_vision_embeds(
         model.tok_embeddings(tokens_T),
@@ -212,6 +214,7 @@ def _evaluate_seed(
                 model,
                 tokenizer=tokenizer,
                 prompt=prompt,
+                ecg=load_ecg(ecg_path),
                 ecg_path=ecg_path,
                 device=device,
                 max_new_tokens=max_new_tokens,
@@ -246,7 +249,16 @@ def _evaluate_seed(
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("checkpoint", type=Path, help="TorchTitan checkpoint/step-N")
-    parser.add_argument("--benchmark", choices=_BENCHMARKS, help="Both by default")
+    parser.add_argument(
+        "--benchmark", choices=(*_BENCHMARKS, "reasoning"), help="R1 and CoT by default"
+    )
+    parser.add_argument(
+        "--dataset", choices=("ptbxl", "mimic_iv_ecg"), help="For reasoning"
+    )
+    parser.add_argument(
+        "--benchmark-data", type=Path, help="ECG-Reasoning JSONL directory"
+    )
+    parser.add_argument("--ecg-base-dir", type=Path, help="Raw WFDB root for reasoning")
     parser.add_argument(
         "--model", choices=("4B", "9B"), default=os.getenv("ORAH_MODEL", "4B")
     )
@@ -258,8 +270,10 @@ def main():
     parser.add_argument(
         "--temperature", type=float, help="Sample at this temperature (default: greedy)"
     )
-    parser.add_argument("--limit", type=int, help="Evaluate N randomly selected rows")
-    parser.add_argument("--max-new-tokens", type=int, default=1024)
+    parser.add_argument(
+        "--limit", type=int, help="Evaluate N rows (first N for reasoning)"
+    )
+    parser.add_argument("--max-new-tokens", type=int, default=_REASONING_MAX_NEW_TOKENS)
     args = parser.parse_args()
     if not (args.checkpoint / ".metadata").is_file():
         parser.error(f"Expected a TorchTitan DCP step directory: {args.checkpoint}")
@@ -275,13 +289,35 @@ def main():
         parser.error("--temperature must be positive and finite")
     if args.max_new_tokens < 1:
         parser.error("--max-new-tokens must be positive")
+    if args.benchmark == "reasoning":
+        if not (args.dataset and args.benchmark_data and args.ecg_base_dir):
+            parser.error(
+                "reasoning requires --dataset, --benchmark-data and --ecg-base-dir"
+            )
+        if (
+            args.temperature is not None
+            or args.seed not in (None, 0)
+            or args.num_seeds != 1
+            or args.max_new_tokens != _REASONING_MAX_NEW_TOKENS
+        ):
+            parser.error("reasoning uses greedy decoding, seed 0 and 1024 new tokens")
+        from ecg_reasoning_benchmark.inference import load_data
+
+        from torchtitan.experiments.orah.reasoning import evaluate_reasoning
+
+        samples = load_data(args.dataset, str(args.benchmark_data))
+        if args.limit is not None and args.limit > len(samples):
+            parser.error(f"--limit exceeds the {len(samples)} rows in {args.dataset}")
+    elif args.dataset or args.benchmark_data or args.ecg_base_dir:
+        parser.error("--dataset, --benchmark-data and --ecg-base-dir require reasoning")
     if not torch.cuda.is_available():
         parser.error("Orah evaluation requires a CUDA GPU")
 
+    seed = 0 if args.benchmark == "reasoning" else args.seed
     seeds = (
         secrets.SystemRandom().sample(range(2**32), args.num_seeds)
-        if args.seed is None
-        else [args.seed]
+        if seed is None
+        else [seed]
     )
     torch.manual_seed(seeds[0])
     torch.set_float32_matmul_precision("high")
@@ -295,21 +331,42 @@ def main():
         ],
     )
     tokenizer = OrahTokenizer.Config().build(tokenizer_path=tokenizer_path)
+    # Full ECG-Reasoning histories can exceed the CoT/R1 prompt budget.
+    max_prompt_tokens = 8192 if args.benchmark == "reasoning" else 4096
     model = _load_model(
         args.checkpoint,
         flavor=args.model,
         tokenizer=tokenizer,
         device=device,
-        max_new_tokens=args.max_new_tokens,
-    )
-    ecg_root = Path(os.environ.get("ORAH_ECG_ROOT", "/"))
-    benchmarks = (
-        [_BENCHMARKS[args.benchmark]] if args.benchmark else _BENCHMARKS.values()
+        max_context_length=max_prompt_tokens + args.max_new_tokens,
     )
     output_dir = args.checkpoint
     if args.limit is not None:
         output_dir /= f"debug_{args.limit}"
 
+    if args.benchmark == "reasoning":
+        evaluate_reasoning(
+            samples=samples[: args.limit],
+            dataset=args.dataset,
+            ecg_base_dir=args.ecg_base_dir,
+            output_dir=output_dir / "ECG-Reasoning-Benchmark",
+            tokenizer=tokenizer,
+            encoder=model.config.vision_encoder,
+            generate=partial(
+                _generate,
+                model,
+                tokenizer=tokenizer,
+                device=device,
+                max_new_tokens=_REASONING_MAX_NEW_TOKENS,
+                temperature=None,
+            ),
+        )
+        return
+
+    ecg_root = Path(os.environ.get("ORAH_ECG_ROOT", "/"))
+    benchmarks = (
+        [_BENCHMARKS[args.benchmark]] if args.benchmark else _BENCHMARKS.values()
+    )
     for benchmark in benchmarks:
         dataset_name = f"ELM-Research/{benchmark}"
         dataset = load_dataset(dataset_name, split="test")
