@@ -3,11 +3,55 @@
 import argparse
 import os
 from pathlib import Path
+import threading
+import time
 
 import torch
 from huggingface_hub import snapshot_download
 
 from website_server import DEFAULT_PORTS, LEADS, read_ecg, serve
+
+
+@torch.inference_mode()
+def _generate(model, *, tokenizer, prompt, ecg, device, max_new_tokens):
+    from torchtitan.models.common.multimodal import build_vision_bank_indices, gather_vision_embeds
+
+    prompt_ids = tokenizer.encode(prompt, add_bos=False, add_eos=False)
+    remaining = model.config.max_context_length - len(prompt_ids)
+    if remaining <= 0:
+        raise ValueError("Token limit reached. Restart the conversation to continue.")
+    budget = min(max_new_tokens, remaining)
+    tokens_T = torch.tensor(prompt_ids, device=device)
+    if ecg is not None:
+        if prompt_ids.count(model.config.ecg_token_id) != model.config.vision_encoder.num_ecg_tokens:
+            raise ValueError("Incorrect number of ECG placeholders.")
+        inputs_TD = gather_vision_embeds(
+            model.tok_embeddings(tokens_T),
+            vision_bank_VD=model.vision_encoder(torch.as_tensor(ecg, device=device).unsqueeze(0)),
+            vision_bank_indices_T=build_vision_bank_indices(tokens_T, placeholder_id=model.config.ecg_token_id),
+        )
+    else:
+        inputs_TD = model.tok_embeddings(tokens_T)
+    stop_ids = {tokenizer.eos_id, tokenizer.token_to_id("<|im_end|>")}
+    positions_T = torch.arange(len(prompt_ids) + budget, device=device)
+    generated = []
+    torch.cuda.synchronize(device)
+    started = time.monotonic()
+    for _ in range(budget):
+        step_positions_T = positions_T[: len(inputs_TD)]
+        hidden_TD = model.forward_embeddings(
+            inputs_TD, step_positions_T, model._get_attention_metadata(step_positions_T),
+        )
+        next_id = model.lm_head(hidden_TD[-1]).argmax()
+        token = next_id.item()
+        if token in stop_ids:
+            break
+        generated.append(token)
+        inputs_TD = torch.cat((inputs_TD, model.tok_embeddings(next_id[None])))
+    torch.cuda.synchronize(device)
+    elapsed = time.monotonic() - started
+    tps = round(len(generated) / elapsed, 1) if elapsed > 0 and generated else None
+    return tokenizer.decode(generated, skip_special_tokens=False).strip(), len(prompt_ids) + len(generated), tps
 
 
 def main():
@@ -24,7 +68,12 @@ def main():
         parser.error("Orah requires a CUDA GPU.")
 
     from torchtitan.experiments.orah import evaluate
-    from torchtitan.experiments.orah.data import OrahTokenizer, prepare_sft_messages
+    from torchtitan.experiments.orah.data import (
+        ECG_TOKEN,
+        OrahTokenizer,
+        _SYSTEM_PROMPT,
+        prepare_sft_messages,
+    )
 
     torch.set_float32_matmul_precision("high")
     device = torch.device("cuda")
@@ -41,34 +90,62 @@ def main():
     if encoder.num_leads != len(LEADS):
         raise RuntimeError(f"Orah encoder expects {encoder.num_leads} leads, got {len(LEADS)}.")
 
-    def chat(messages, kind, raw):
-        if kind != "xml":
-            raise ValueError("Orah requires a 12-lead ECG XML file.")
-        signal = read_ecg(raw, 250, target_length=encoder.segment_length)
-        if signal.shape != (encoder.num_leads, encoder.segment_length):
-            raise ValueError(
-                f"Expected ECG shape ({encoder.num_leads}, {encoder.segment_length}), "
-                f"got {signal.shape}."
-            )
-        history = prepare_sft_messages(
-            messages, num_ecg_tokens=encoder.num_ecg_tokens
-        )
-        for message in history:
-            if message["role"] == "assistant":
-                message["reasoning_content"] = ""
-        prompt = tokenizer.apply_chat_template(
-            history, add_generation_prompt=True, enable_thinking=True
-        ).removesuffix("<think>\n")
-        response = evaluate._generate(
-            model, tokenizer=tokenizer, prompt=prompt, ecg=signal, ecg_path="ECG",
-            device=device, max_new_tokens=1024, temperature=None,
-        )
-        _, answer = evaluate._split_response(response)
-        if not answer or ("<answer>" in response and "</answer>" not in response):
-            raise RuntimeError("Orah did not finish its answer.")
-        return answer
+    max_tokens = model.config.max_context_length
+    lock = threading.Lock()
+    session = {"visible": [], "raw": [], "signal": None, "tokens": 0}
 
-    serve("orah", chat, port=args.port, host=args.host)
+    def info():
+        return {"tokens": session["tokens"], "max_tokens": max_tokens}
+
+    def reset():
+        with lock:
+            session.update(visible=[], raw=[], signal=None, tokens=0)
+
+    def chat(messages, kind, raw):
+        with lock:
+            continuing = len(messages) > 1 and session["visible"] == messages[:-1]
+            raw_replies = list(session["raw"]) if continuing else []
+            if kind == "xml":
+                signal = session["signal"] if continuing and session["signal"] is not None else read_ecg(raw, 250, target_length=encoder.segment_length)
+                if signal.shape != (encoder.num_leads, encoder.segment_length):
+                    raise ValueError(f"Expected ECG shape ({encoder.num_leads}, {encoder.segment_length}), got {signal.shape}.")
+                history = prepare_sft_messages(messages, num_ecg_tokens=encoder.num_ecg_tokens)
+            elif kind is None:
+                signal = None
+                history = [
+                    {"role": "system", "content": _SYSTEM_PROMPT},
+                    *[{"role": m["role"], "content": m["content"].replace(ECG_TOKEN, "")} for m in messages],
+                ]
+            else:
+                raise ValueError("Orah only supports 12-lead ECG XML or text.")
+
+            reply_idx = 0
+            for message in history:
+                if message["role"] == "assistant":
+                    if reply_idx < len(raw_replies):
+                        message["content"] = raw_replies[reply_idx]
+                    message["reasoning_content"] = ""
+                    reply_idx += 1
+
+            prompt = tokenizer.apply_chat_template(
+                history, add_generation_prompt=True, enable_thinking=True
+            ).removesuffix("<think>\n")
+            response, total_tokens, tps = _generate(
+                model, tokenizer=tokenizer, prompt=prompt, ecg=signal,
+                device=device, max_new_tokens=1024,
+            )
+            _, answer = evaluate._split_response(response)
+            if not answer or ("<answer>" in response and "</answer>" not in response):
+                raise RuntimeError("Orah did not finish its answer.")
+            session.update(
+                visible=[*messages, {"role": "assistant", "content": answer}],
+                raw=[*raw_replies, response.replace(ECG_TOKEN, "")],
+                signal=signal,
+                tokens=total_tokens,
+            )
+            return {"answer": answer, "tokens": total_tokens, "max_tokens": max_tokens, "tokens_per_sec": tps}
+
+    serve("orah", chat, port=args.port, host=args.host, info=info, reset=reset)
 
 
 if __name__ == "__main__":

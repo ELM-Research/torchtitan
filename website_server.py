@@ -5,7 +5,7 @@ import json
 from math import gcd
 import os
 import traceback
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from xml.etree import ElementTree
 from zlib import crc32
 
@@ -160,7 +160,7 @@ def parse_request(data):
     return messages, file["type"], raw
 
 
-def serve(name, chat, *, port=None, host="127.0.0.1"):
+def serve(name, chat, *, port=None, host="127.0.0.1", info=None, reset=None):
     if port is None:
         port = int(os.getenv(f"{name.upper()}_PORT", DEFAULT_PORTS[name]))
     if not 1 <= port <= 65535:
@@ -176,7 +176,16 @@ def serve(name, chat, *, port=None, host="127.0.0.1"):
             self.end_headers()
             self.wfile.write(body)
 
+        def do_GET(self):
+            if self.path != f"/api/{name}":
+                return self.send_error(404)
+            self.reply(200, info() if info else {})
+
         def do_POST(self):
+            if self.path == f"/api/{name}/reset":
+                if reset:
+                    reset()
+                return self.reply(200, info() if info else {})
             if self.path != f"/api/{name}":
                 return self.send_error(404)
             if self.headers.get_content_type() != "application/json":
@@ -185,15 +194,14 @@ def serve(name, chat, *, port=None, host="127.0.0.1"):
                 size = int(self.headers.get("Content-Length", 0))
                 if size <= 0:
                     return self.reply(400, {"error": "Empty request."})
-                data = json.loads(self.rfile.read(size))
-                answer = chat(*parse_request(data))
+                result = chat(*parse_request(json.loads(self.rfile.read(size))))
             except ValueError as error:
                 return self.reply(400, {"error": str(error)})
             except Exception:
                 traceback.print_exc()
                 return self.reply(502, {"error": f"Generation failed. Check the {name} server."})
-            self.reply(200, {"answer": answer})
+            self.reply(200, result if isinstance(result, dict) else {"answer": result})
 
-    with HTTPServer((host, port), Handler) as server:
+    with ThreadingHTTPServer((host, port), Handler) as server:
         print(f"{name} listening on http://{host}:{port}", flush=True)
         server.serve_forever()
