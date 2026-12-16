@@ -24,7 +24,7 @@ We use cuda 13.2
 
 1. uv venv
 2. source .venv/bin/activate
-3. pip install --pre torch torchvision --index-url https://download.pytorch.org/whl/nightly/cu132 # important to get nightly
+3. pip install --pre torch torchvision --index-url https://download.pytorch.org/whl/nightly/cu132 # 12.6
 4. pip install -r requirements.txt
 5. pip install ninja psutil
 6. git clone https://github.com/Dao-AILab/flash-attention.git and cd into hopper
