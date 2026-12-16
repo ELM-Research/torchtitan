@@ -185,11 +185,6 @@ def serve(name, chat, *, port=None, host="127.0.0.1", info=None, reset=None):
                 return self.send_error(404)
             self.reply(200, info() if info else {})
 
-        def do_GET(self):
-            if self.path != f"/api/{name}":
-                return self.send_error(404)
-            self.reply(200, info() if info else {})
-
         def do_POST(self):
             if self.path == f"/api/{name}/reset":
                 if reset:
@@ -203,9 +198,6 @@ def serve(name, chat, *, port=None, host="127.0.0.1", info=None, reset=None):
                 size = int(self.headers.get("Content-Length", 0))
                 if size <= 0:
                     return self.reply(400, {"error": "Empty request."})
-<<<<<<< HEAD
-                result = chat(*parse_request(json.loads(self.rfile.read(size))))
-=======
                 messages, kind, raw = parse_request(json.loads(self.rfile.read(size)))
             except ValueError as error:
                 return self.reply(400, {"error": str(error)})
@@ -245,7 +237,6 @@ def serve(name, chat, *, port=None, host="127.0.0.1", info=None, reset=None):
 
             try:
                 result = chat(messages, kind, raw)
->>>>>>> 349e9a73782217df47353016afdf1dd3ad0eb5bd
             except ValueError as error:
                 return self.reply(400, {"error": str(error)})
             except Exception:

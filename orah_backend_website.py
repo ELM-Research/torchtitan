@@ -9,16 +9,12 @@ import time
 import torch
 from huggingface_hub import snapshot_download
 
-from website_server import DEFAULT_PORTS, LEADS, read_ecg, serve
+from ecg_chat import DEFAULT_PORTS, LEADS, read_ecg, serve
 
 
 @torch.inference_mode()
-<<<<<<< HEAD
-def _generate(model, *, tokenizer, prompt, ecg, device, max_new_tokens):
-=======
 def _generate(model, *, tokenizer, prompt, ecg, device, max_new_tokens,
               emit=None, base_tokens=0, cancel=None):
->>>>>>> 349e9a73782217df47353016afdf1dd3ad0eb5bd
     from torchtitan.models.common.multimodal import build_vision_bank_indices, gather_vision_embeds
 
     prompt_ids = tokenizer.encode(prompt, add_bos=False, add_eos=False)
@@ -40,18 +36,12 @@ def _generate(model, *, tokenizer, prompt, ecg, device, max_new_tokens,
     stop_ids = {tokenizer.eos_id, tokenizer.token_to_id("<|im_end|>")}
     positions_T = torch.arange(len(prompt_ids) + budget, device=device)
     generated = []
-<<<<<<< HEAD
-    torch.cuda.synchronize(device)
-    started = time.monotonic()
-    for _ in range(budget):
-=======
     emitted, in_answer = 0, False
     torch.cuda.synchronize(device)
     started = time.monotonic()
     for _ in range(budget):
         if cancel and cancel.is_set():
             raise InterruptedError
->>>>>>> 349e9a73782217df47353016afdf1dd3ad0eb5bd
         step_positions_T = positions_T[: len(inputs_TD)]
         hidden_TD = model.forward_embeddings(
             inputs_TD, step_positions_T, model._get_attention_metadata(step_positions_T),
@@ -61,8 +51,6 @@ def _generate(model, *, tokenizer, prompt, ecg, device, max_new_tokens,
         if token in stop_ids:
             break
         generated.append(token)
-<<<<<<< HEAD
-=======
         if emit:
             text = tokenizer.decode(generated, skip_special_tokens=False).rstrip("\ufffd")
             if (idx := text.rfind("<")) != -1 and ">" not in text[idx:] and len(text) - idx <= 10:
@@ -79,7 +67,6 @@ def _generate(model, *, tokenizer, prompt, ecg, device, max_new_tokens,
                 dt = time.monotonic() - started
                 emit({"type": "usage", "tokens": base_tokens + len(prompt_ids) + len(generated),
                       "tokens_per_sec": round(len(generated) / dt, 1) if dt > 0 else None})
->>>>>>> 349e9a73782217df47353016afdf1dd3ad0eb5bd
         inputs_TD = torch.cat((inputs_TD, model.tok_embeddings(next_id[None])))
     torch.cuda.synchronize(device)
     elapsed = time.monotonic() - started
@@ -125,25 +112,13 @@ def main():
 
     max_tokens = model.config.max_context_length
     lock = threading.Lock()
-<<<<<<< HEAD
-=======
     cancel = threading.Event()
->>>>>>> 349e9a73782217df47353016afdf1dd3ad0eb5bd
     session = {"visible": [], "raw": [], "signal": None, "tokens": 0}
 
     def info():
         return {"tokens": session["tokens"], "max_tokens": max_tokens}
 
     def reset():
-<<<<<<< HEAD
-        with lock:
-            session.update(visible=[], raw=[], signal=None, tokens=0)
-
-    def chat(messages, kind, raw):
-        with lock:
-            continuing = len(messages) > 1 and session["visible"] == messages[:-1]
-            raw_replies = list(session["raw"]) if continuing else []
-=======
         cancel.set()
         with lock:
             session.update(visible=[], raw=[], signal=None, tokens=0)
@@ -154,7 +129,6 @@ def main():
             continuing = len(messages) > 1 and session["visible"] == messages[:-1]
             raw_replies = list(session["raw"]) if continuing else []
             base_tokens = session["tokens"] if continuing else 0
->>>>>>> 349e9a73782217df47353016afdf1dd3ad0eb5bd
             if kind == "xml":
                 signal = session["signal"] if continuing and session["signal"] is not None else read_ecg(raw, 250, target_length=encoder.segment_length)
                 if signal.shape != (encoder.num_leads, encoder.segment_length):
@@ -180,24 +154,15 @@ def main():
             prompt = tokenizer.apply_chat_template(
                 history, add_generation_prompt=True, enable_thinking=True
             ).removesuffix("<think>\n")
-<<<<<<< HEAD
-            response, total_tokens, tps = _generate(
-                model, tokenizer=tokenizer, prompt=prompt, ecg=signal,
-                device=device, max_new_tokens=1024,
-=======
             response, turn_tokens, tps = _generate(
                 model, tokenizer=tokenizer, prompt=prompt, ecg=signal,
                 device=device, max_new_tokens=1024,
                 emit=emit, base_tokens=base_tokens, cancel=cancel,
->>>>>>> 349e9a73782217df47353016afdf1dd3ad0eb5bd
             )
             _, answer = evaluate._split_response(response)
             if not answer or ("<answer>" in response and "</answer>" not in response):
                 raise RuntimeError("Orah did not finish its answer.")
-<<<<<<< HEAD
-=======
             total_tokens = base_tokens + turn_tokens
->>>>>>> 349e9a73782217df47353016afdf1dd3ad0eb5bd
             session.update(
                 visible=[*messages, {"role": "assistant", "content": answer}],
                 raw=[*raw_replies, response.replace(ECG_TOKEN, "")],
