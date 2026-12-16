@@ -4,6 +4,7 @@ import base64
 import json
 from math import gcd
 import os
+import threading
 import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from xml.etree import ElementTree
@@ -174,7 +175,15 @@ def serve(name, chat, *, port=None, host="127.0.0.1", info=None, reset=None):
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
-            self.wfile.write(body)
+            try:
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+        def do_GET(self):
+            if self.path != f"/api/{name}":
+                return self.send_error(404)
+            self.reply(200, info() if info else {})
 
         def do_GET(self):
             if self.path != f"/api/{name}":
@@ -194,7 +203,49 @@ def serve(name, chat, *, port=None, host="127.0.0.1", info=None, reset=None):
                 size = int(self.headers.get("Content-Length", 0))
                 if size <= 0:
                     return self.reply(400, {"error": "Empty request."})
+<<<<<<< HEAD
                 result = chat(*parse_request(json.loads(self.rfile.read(size))))
+=======
+                messages, kind, raw = parse_request(json.loads(self.rfile.read(size)))
+            except ValueError as error:
+                return self.reply(400, {"error": str(error)})
+
+            if "text/event-stream" in (self.headers.get("Accept") or "").lower():
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                lock = threading.Lock()
+                closed = False
+
+                def emit(event):
+                    nonlocal closed
+                    if closed:
+                        return
+                    chunk = f"data: {json.dumps(event)}\n\n".encode()
+                    with lock:
+                        try:
+                            self.wfile.write(chunk)
+                            self.wfile.flush()
+                        except OSError:
+                            closed = True
+
+                try:
+                    result = chat(messages, kind, raw, emit=emit)
+                except InterruptedError:
+                    emit({"type": "error", "error": "Interrupted."})
+                except ValueError as error:
+                    emit({"type": "error", "error": str(error)})
+                except Exception:
+                    traceback.print_exc()
+                    emit({"type": "error", "error": f"Generation failed. Check the {name} server."})
+                else:
+                    emit({"type": "done", **(result if isinstance(result, dict) else {"answer": result})})
+                return
+
+            try:
+                result = chat(messages, kind, raw)
+>>>>>>> 349e9a73782217df47353016afdf1dd3ad0eb5bd
             except ValueError as error:
                 return self.reply(400, {"error": str(error)})
             except Exception:
