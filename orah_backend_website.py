@@ -9,7 +9,7 @@ import time
 import torch
 from huggingface_hub import snapshot_download
 
-from ecg_chat import DEFAULT_PORTS, LEADS, read_ecg, serve
+from website_server import DEFAULT_PORTS, LEADS, read_ecg, serve
 
 
 @torch.inference_mode()
